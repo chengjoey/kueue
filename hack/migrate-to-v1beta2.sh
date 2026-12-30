@@ -53,7 +53,10 @@ Usage: $(basename "$0") [OPTIONS]
 Migrates Kueue resources to v1beta2.
 
 With the 'annotate' patch type, objects that already carry the annotation
-kueue.x-k8s.io/storage-version=<target version> are skipped, so reruns only patch what is left.
+kueue.x-k8s.io/storage-version=<target version> and have no managedFields entries
+referencing another kueue.x-k8s.io API version are skipped, so reruns only patch
+what is left. Each migration patch also clears managedFields so no stale
+kueue.x-k8s.io API versions remain after old versions are removed from the CRDs.
 Objects deleted while the script runs are reported as gone, not as failures.
 A kind whose CRD storage version is not the target version is skipped with an error.
 The script reads the Kueue CRDs to check their storage version, so it needs 'get' on
@@ -203,7 +206,11 @@ fi
 namespaces=$(kubectl get ns -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -E "$NAMESPACE_REGEX")
 printf "Found namespaces: %s.\n\n" "$(echo "$namespaces" | paste -sd ',' -)"
 
-patch_payload='{"apiVersion":"kueue.x-k8s.io/v1beta2"}'
+if [[ "${PATCH_TYPE}" == "annotate" ]]; then
+  patch_payload="{\"metadata\":{\"annotations\":{\"kueue.x-k8s.io/storage-version\":\"${MIGRATE_TO_API_VERSION}\"},\"managedFields\":[{}]}}"
+else
+  patch_payload="{\"apiVersion\":\"kueue.x-k8s.io/${MIGRATE_TO_API_VERSION}\",\"metadata\":{\"managedFields\":[{}]}}"
+fi
 
 exit_code=0
 
@@ -211,19 +218,33 @@ exit_code=0
 stderr_file=$(mktemp)
 trap 'rm -f "${stderr_file}"' EXIT
 
+function has_stale_managed_fields() {
+  local managed_versions=$1
+  local target_api_version="kueue.x-k8s.io/${MIGRATE_TO_API_VERSION}"
+  local -a api_versions=()
+  local api_version
+  read -r -a api_versions <<< "${managed_versions}"
+  for api_version in "${api_versions[@]}"; do
+    if [[ "${api_version}" == kueue.x-k8s.io/* && "${api_version}" != "${target_api_version}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 function apply_patches() {
   local kind=$1
   local ns=$2
 
   printf "  → Fetching resources%s.\n" "${ns:+ in namespace $ns}"
 
-  local resources_cmd="kubectl get \"${kind}.${KUBECTL_GET_API_VERSION}.kueue.x-k8s.io\" -o jsonpath='{range .items[*]}{.metadata.name}{\"\t\"}{.metadata.annotations.kueue\.x-k8s\.io/storage-version}{\"\n\"}{end}' ${ns:+-n \"$ns\"}"
+  local resources_cmd="kubectl get \"${kind}.${KUBECTL_GET_API_VERSION}.kueue.x-k8s.io\" -o jsonpath='{range .items[*]}{.metadata.name}{\"|\"}{.metadata.annotations.kueue\.x-k8s\.io/storage-version}{\"|\"}{.metadata.managedFields[*].apiVersion}{\"\n\"}{end}' ${ns:+-n \"$ns\"}"
 
   if $VERBOSE; then
     echo "  → ${resources_cmd}"
   fi
 
-  # Get resources as "name<TAB>storage-version annotation" lines
+  # Get resources as "name|storage-version annotation|managedFields apiVersions" lines.
   # Skip "Warning: This version is deprecated. Use v1beta2 instead" from stderr.
   local resources
   resources=$(eval "${resources_cmd}" 2> >(grep -v -i -F "Warning: This version is deprecated. Use v1beta2 instead." >&2) | awk NF)
@@ -252,8 +273,9 @@ function apply_patches() {
 
   local names=()
   local skipped=0
-  while IFS=$'\t' read -r name version; do
-    if [[ "${PATCH_TYPE}" == "annotate" && "${REANNOTATE}" != "true" && "${version}" == "${MIGRATE_TO_API_VERSION}" ]]; then
+  local name version managed_versions
+  while IFS='|' read -r name version managed_versions; do
+    if [[ "${PATCH_TYPE}" == "annotate" && "${REANNOTATE}" != "true" && "${version}" == "${MIGRATE_TO_API_VERSION}" ]] && ! has_stale_managed_fields "${managed_versions}"; then
       skipped=$((skipped + 1))
     else
       names+=("$name")
@@ -271,23 +293,13 @@ function apply_patches() {
 
   for (( start = 0; start < todo; start += BATCH_SIZE )); do
     chunk_size=$(( todo - start < BATCH_SIZE ? todo - start : BATCH_SIZE ))
-    if [[ "${PATCH_TYPE}" == "annotate" ]]; then
-      # shellcheck disable=SC2206
-      patch_cmd=(kubectl annotate "$kind.kueue.x-k8s.io" "${names[@]:start:chunk_size}" "kueue.x-k8s.io/storage-version=${MIGRATE_TO_API_VERSION}" --overwrite -o name $DRY_RUN)
-      if [[ -n "$ns" ]]; then
-        # Namespaced resource
-        patch_cmd+=(-n "$ns")
-      fi
-    else
-      patch_cmd=(kubectl patch "$kind.${MIGRATE_TO_API_VERSION}.kueue.x-k8s.io" "${names[@]:start:chunk_size}")
-      if [[ -n "$ns" ]]; then
-        # Namespaced resource
-        patch_cmd+=(-n "$ns")
-      fi
-
-      # shellcheck disable=SC2206
-      patch_cmd+=(--type=merge -p "$patch_payload" -o name $DRY_RUN)
+    patch_cmd=(kubectl patch "$kind.${MIGRATE_TO_API_VERSION}.kueue.x-k8s.io" "${names[@]:start:chunk_size}")
+    if [[ -n "$ns" ]]; then
+      # Namespaced resource
+      patch_cmd+=(-n "$ns")
     fi
+    # shellcheck disable=SC2206
+    patch_cmd+=(--type=merge -p "$patch_payload" -o name $DRY_RUN)
 
     if $VERBOSE; then
         echo "    └─ ${patch_cmd[*]}"
